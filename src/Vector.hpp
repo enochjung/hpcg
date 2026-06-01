@@ -22,94 +22,103 @@
 #define VECTOR_HPP
 #include <cassert>
 #include <cstdlib>
+#include <numa.h>
 #include "Geometry.hpp"
 
-struct Vector_STRUCT {
-  local_int_t localLength;  //!< length of local portion of the vector
-  double * values;          //!< array of values
-  /*!
-   This is for storing optimized data structures created in OptimizeProblem and
-   used inside optimized ComputeSPMV().
-   */
-  void * optimizationData;
+#define NUMA_ALLOC(TYPE,LENGTH) ((TYPE*)numa_alloc_onnode(sizeof(TYPE)*(LENGTH),1))
+#define NUMA_FREE(PTR,TYPE,LENGTH) numa_free((PTR),sizeof(TYPE)*(LENGTH))
 
+struct Vector_STRUCT {
+    local_int_t localLength;  //!< length of local portion of the vector
+    double* values;          //!< array of values
+    /*!
+     This is for storing optimized data structures created in OptimizeProblem and
+     used inside optimized ComputeSPMV().
+     */
+    void* optimizationData;
 };
 typedef struct Vector_STRUCT Vector;
 
 /*!
-  Initializes input vector.
+ Initializes input vector.
 
-  @param[in] v
-  @param[in] localLength Length of local portion of input vector
+ @param[in] v
+ @param[in] localLength Length of local portion of input vector
  */
-inline void InitializeVector(Vector & v, local_int_t localLength) {
-  v.localLength = localLength;
-  v.values = new double[localLength];
-  v.optimizationData = 0;
-  return;
+inline void InitializeVector(Vector &v, local_int_t localLength) {
+    v.localLength = localLength;
+    v.values = NUMA_ALLOC(double, localLength);
+    v.optimizationData = 0;
+    return;
 }
 
 /*!
-  Fill the input vector with zero values.
+ Fill the input vector with zero values.
 
-  @param[inout] v - On entrance v is initialized, on exit all its values are zero.
+ @param[inout] v - On entrance v is initialized, on exit all its values are zero.
  */
-inline void ZeroVector(Vector & v) {
-  local_int_t localLength = v.localLength;
-  double * vv = v.values;
-  for (int i=0; i<localLength; ++i) vv[i] = 0.0;
-  return;
+inline void ZeroVector(Vector &v) {
+    local_int_t localLength = v.localLength;
+    double* vv = v.values;
+    for (int i=0; i<localLength; ++i) {
+        vv[i] = 0.0;
+    }
+    return;
 }
 /*!
-  Multiply (scale) a specific vector entry by a given value.
+ Multiply (scale) a specific vector entry by a given value.
 
-  @param[inout] v Vector to be modified
-  @param[in] index Local index of entry to scale
-  @param[in] value Value to scale by
+ @param[inout] v Vector to be modified
+ @param[in] index Local index of entry to scale
+ @param[in] value Value to scale by
  */
-inline void ScaleVectorValue(Vector & v, local_int_t index, double value) {
-  assert(index>=0 && index < v.localLength);
-  double * vv = v.values;
-  vv[index] *= value;
-  return;
+inline void ScaleVectorValue(Vector &v, local_int_t index, double value) {
+    assert(0 <= index && index < v.localLength);
+    double* vv = v.values;
+    vv[index] *= value;
+    return;
 }
 /*!
-  Fill the input vector with pseudo-random values.
+ Fill the input vector with pseudo-random values.
 
-  @param[in] v
+ @param[in] v
  */
-inline void FillRandomVector(Vector & v) {
-  local_int_t localLength = v.localLength;
-  double * vv = v.values;
-  for (int i=0; i<localLength; ++i) vv[i] = rand() / (double)(RAND_MAX) + 1.0;
-  return;
+inline void FillRandomVector(Vector &v) {
+    local_int_t localLength = v.localLength;
+    double * vv = v.values;
+    for (int i=0; i<localLength; ++i) {
+        vv[i] = rand() / (double)(RAND_MAX) + 1.0;
+    }
+    return;
 }
 /*!
-  Copy input vector to output vector.
+ Copy input vector to output vector.
 
-  @param[in] v Input vector
-  @param[in] w Output vector
+ @param[in] v Input vector
+ @param[in] w Output vector
  */
-inline void CopyVector(const Vector & v, Vector & w) {
-  local_int_t localLength = v.localLength;
-  assert(w.localLength >= localLength);
-  double * vv = v.values;
-  double * wv = w.values;
-  for (int i=0; i<localLength; ++i) wv[i] = vv[i];
-  return;
+inline void CopyVector(const Vector &v, Vector &w) {
+    local_int_t localLength = v.localLength;
+    assert(w.localLength >= localLength);
+    double* vv = v.values;
+    double* wv = w.values;
+    for (int i=0; i<localLength; ++i) {
+        wv[i] = vv[i];
+    }
+    return;
 }
 
 
 /*!
-  Deallocates the members of the data structure of the known system matrix provided they are not 0.
+ Deallocates the members of the data structure of the known system matrix provided they are not 0.
 
-  @param[in] A the known system matrix
+ @param[in] A the known system matrix
  */
-inline void DeleteVector(Vector & v) {
-
-  delete [] v.values;
-  v.localLength = 0;
-  return;
+inline void DeleteVector(Vector &v) {
+    NUMA_FREE(v.values, double, v.localLength);
+    v.values = 0;
+    v.localLength = 0;
+    return;
 }
 
 #endif // VECTOR_HPP

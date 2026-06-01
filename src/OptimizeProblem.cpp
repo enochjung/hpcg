@@ -19,6 +19,26 @@
  */
 
 #include "OptimizeProblem.hpp"
+
+#include <vector>
+#include <cassert>
+#include <algorithm>
+#include <numa.h>
+
+#define NUMA_ALLOC(TYPE,LENGTH) ((TYPE*)numa_alloc_onnode(sizeof(TYPE)*(LENGTH),1))
+#define NUMA_FREE(PTR,TYPE,LENGTH) numa_free((PTR),sizeof(TYPE)*(LENGTH))
+
+static double allocated_memory = 0.0;
+static int optimize_matrix(SparseMatrix *A);
+static int build_custom_index_map(
+    local_int_t* g2c,
+    local_int_t* c2g,
+    local_int_t nrow,
+    local_int_t nx,
+    local_int_t ny,
+    local_int_t nz
+);
+
 /*!
   Optimizes the data structures used for CG iteration to increase the
   performance of the benchmark version of the preconditioned CG algorithm.
@@ -34,74 +54,200 @@
   @see GenerateGeometry
   @see GenerateProblem
 */
-int OptimizeProblem(SparseMatrix & A, CGData & data, Vector & b, Vector & x, Vector & xexact) {
+int OptimizeProblem(SparseMatrix &A, CGData &data, Vector &b, Vector &x, Vector &xexact) {
+    SparseMatrix *ptr = &A;
 
-  // This function can be used to completely transform any part of the data structures.
-  // Right now it does nothing, so compiling with a check for unused variables results in complaints
-
-#if defined(HPCG_USE_MULTICOLORING)
-  const local_int_t nrow = A.localNumberOfRows;
-  std::vector<local_int_t> colors(nrow, nrow); // value `nrow' means `uninitialized'; initialized colors go from 0 to nrow-1
-  int totalColors = 1;
-  colors[0] = 0; // first point gets color 0
-
-  // Finds colors in a greedy (a likely non-optimal) fashion.
-
-  for (local_int_t i=1; i < nrow; ++i) {
-    if (colors[i] == nrow) { // if color not assigned
-      std::vector<int> assigned(totalColors, 0);
-      int currentlyAssigned = 0;
-      const local_int_t * const currentColIndices = A.mtxIndL[i];
-      const int currentNumberOfNonzeros = A.nonzerosInRow[i];
-
-      for (int j=0; j< currentNumberOfNonzeros; j++) { // scan neighbors
-        local_int_t curCol = currentColIndices[j];
-        if (curCol < i) { // if this point has an assigned color (points beyond `i' are unassigned)
-          if (assigned[colors[curCol]] == 0)
-            currentlyAssigned += 1;
-          assigned[colors[curCol]] = 1; // this color has been used before by `curCol' point
-        } // else // could take advantage of indices being sorted
-      }
-
-      if (currentlyAssigned < totalColors) { // if there is at least one color left to use
-        for (int j=0; j < totalColors; ++j)  // try all current colors
-          if (assigned[j] == 0) { // if no neighbor with this color
-            colors[i] = j;
-            break;
-          }
-      } else {
-        if (colors[i] == nrow) {
-          colors[i] = totalColors;
-          totalColors += 1;
+    int ierr = 0;
+    while (ptr != 0) {
+        if ((ierr = optimize_matrix(ptr))) {
+            return ierr;
         }
-      }
+        ptr = ptr->Ac;
     }
-  }
 
-  std::vector<local_int_t> counters(totalColors);
-  for (local_int_t i=0; i<nrow; ++i)
-    counters[colors[i]]++;
+    return 0;
+}
 
-  // form in-place prefix scan
-  local_int_t old=counters[0], old0;
-  for (local_int_t i=1; i < totalColors; ++i) {
-    old0 = counters[i];
-    counters[i] = counters[i-1] + old;
-    old = old0;
-  }
-  counters[0] = 0;
+static int build_custom_index_map(
+    local_int_t* g2c,
+    local_int_t* c2g,
+    local_int_t nrow,
+    local_int_t nx,
+    local_int_t ny,
+    local_int_t nz
+) {
+    std::vector<local_int_t> level(nrow, 0);
+    
+    std::vector<local_int_t> level_counts(nrow, 0);
 
-  // translate `colors' into a permutation
-  for (local_int_t i=0; i<nrow; ++i) // for each color `c'
-    colors[i] = counters[colors[i]]++;
-#endif
+    for (local_int_t i=0; i<nrow; ++i) {
+        local_int_t x = i % nx;
+        local_int_t y = (i / nx) % ny;
+        local_int_t z = i / (nx * ny);
+        
+        local_int_t max_prev_level = -1;
 
-  return 0;
+        if (z > 0) {
+            local_int_t tz = z - 1;
+            for (local_int_t dy=-1; dy<2; ++dy) {
+                local_int_t ty = y + dy;
+                if (ty >= 0 && ty < ny) {
+                    for (local_int_t dx=-1; dx<2; ++dx) {
+                        local_int_t tx = x + dx;
+                        if (tx >= 0 && tx < nx) {
+                            local_int_t j = tz * ny * nx + ty * nx + tx;
+                            if (level[j] > max_prev_level) {
+                                max_prev_level = level[j];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        if (y > 0) {
+            local_int_t ty = y - 1;
+            for (local_int_t dx=-1; dx<2; ++dx) {
+                local_int_t tx = x + dx;
+                if (tx >= 0 && tx < nx) {
+                    local_int_t j = z * ny * nx + ty * nx + tx;
+                    if (level[j] > max_prev_level) {
+                        max_prev_level = level[j];
+                    }
+                }
+            }
+        }
+
+        if (x > 0) {
+            local_int_t j = i - 1;
+            if (level[j] > max_prev_level) {
+                max_prev_level = level[j];
+            }
+        }
+
+        level[i] = max_prev_level + 1;
+        level_counts[level[i]] += 1;
+    }
+
+    std::vector<local_int_t> level_offsets(nrow, 0);
+    local_int_t current_offset = 0;
+    for (local_int_t i=0; i<nrow; ++i) {
+        if (level_counts[i] == 0) {
+            break;
+        }
+        level_offsets[i] = current_offset;
+        current_offset += level_counts[i];
+    }
+
+    for (local_int_t i=0; i<nrow; ++i) {
+        local_int_t lvl = level[i];
+        local_int_t custom_idx = level_offsets[lvl];
+        level_offsets[lvl] += 1;
+        
+        g2c[i] = custom_idx;
+        c2g[custom_idx] = i;
+    }
+
+    return 0;
+}
+
+static int optimize_matrix(SparseMatrix *A) {
+    int ierr;
+
+    const local_int_t nrow = A->localNumberOfRows;
+
+    local_int_t* cols = NUMA_ALLOC(local_int_t, nrow * 32 + 1024);
+    double*      vals = NUMA_ALLOC(     double, nrow * 32 + 1024);
+    double*      invd = NUMA_ALLOC(     double, nrow);
+    allocated_memory += sizeof(local_int_t) * nrow * 32 + 1024;
+    allocated_memory += sizeof(     double) * nrow * 32 + 1024;
+    allocated_memory += sizeof(     double) * nrow;
+    cols = cols + 512;
+    vals = vals + 512;
+
+
+    local_int_t* general_to_custom_idx = NUMA_ALLOC(local_int_t, nrow);
+    local_int_t* custom_to_general_idx = NUMA_ALLOC(local_int_t, nrow);
+    allocated_memory += sizeof(local_int_t) * nrow;
+    allocated_memory += sizeof(local_int_t) * nrow;
+
+    double* tmp_nrow = NUMA_ALLOC(double, nrow);
+    double*   tmp_64 = NUMA_ALLOC(double,   64);
+    allocated_memory += sizeof(double) * nrow;
+    allocated_memory += sizeof(double) * 64;
+
+    local_int_t nx = A->geom->nx;
+    local_int_t ny = A->geom->ny;
+    local_int_t nz = A->geom->nz;
+
+    if ((ierr = build_custom_index_map(general_to_custom_idx, custom_to_general_idx, nrow, nx, ny, nz))) {
+        return ierr;
+    }
+
+    for (local_int_t row=0; row<nrow; ++row) {
+        local_int_t nnzs = (local_int_t)A->nonzerosInRow[row];
+        local_int_t custom_row = general_to_custom_idx[row];
+
+        local_int_t lnnz = 0;
+        local_int_t unnz = 0;
+
+        for (local_int_t i=0; i<nnzs; ++i) {
+            local_int_t col = A->mtxIndL[row][i];
+            local_int_t custom_col = general_to_custom_idx[col];
+            double      val = A->matrixValues[row][i];
+
+            if (custom_col < custom_row) {
+                cols[custom_row * 32 + lnnz] = custom_col;
+                vals[custom_row * 32 + lnnz] = val;
+                lnnz += 1;
+            }
+            else if (custom_col == custom_row) {
+                cols[custom_row * 32 + 16] = custom_col;
+                vals[custom_row * 32 + 16] = val;
+                invd[custom_row] = 1.0 / val;
+            }
+            else {
+                cols[custom_row * 32 + 17 + unnz] = custom_col;
+                vals[custom_row * 32 + 17 + unnz] = val;
+                unnz += 1;
+            }
+        }
+        if (lnnz > 0) {
+            for (local_int_t i=lnnz; i<16; ++i) {
+                cols[custom_row * 32 + i] = cols[custom_row * 32 + i - 1];
+            }
+        }
+        if (unnz > 0) {
+            for (local_int_t i=17+unnz; i<32; ++i) {
+                cols[custom_row * 32 + i] = cols[custom_row * 32 + i - 1];
+            }
+        }
+    }
+    for (local_int_t i=0; i<128; ++i) {
+        cols[-1-i] = cols[-i];
+        vals[-1-i] = 0.0;
+    }
+    for (local_int_t i=0; i<128; ++i) {
+        cols[nrow * 32 + i] = cols[nrow * 32 + i - 1];
+        vals[nrow * 32 + i] = 0.0;
+    }
+
+    A->optimizationData = new MyELL;
+    allocated_memory += sizeof(MyELL);
+
+    A->optimizationData->nrow = nrow;
+    A->optimizationData->cols = cols;
+    A->optimizationData->vals = vals;
+    A->optimizationData->invd = invd;
+    A->optimizationData->general_to_custom_idx = general_to_custom_idx;
+    A->optimizationData->custom_to_general_idx = custom_to_general_idx;
+    A->optimizationData->tmp_nrow = tmp_nrow;
+    A->optimizationData->tmp_64 = tmp_64;
+
+    return 0;
 }
 
 // Helper function (see OptimizeProblem.hpp for details)
-double OptimizeProblemMemoryUse(const SparseMatrix & A) {
-
-  return 0.0;
-
+double OptimizeProblemMemoryUse(const SparseMatrix &A) {
+    return allocated_memory;
 }

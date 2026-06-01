@@ -1,0 +1,13 @@
+/*
+!/.gitignore
+!/AUTHORS
+!/configure
+!/COPYRIGHT
+!/INSTALL
+!/LICENSE
+!/Makefile
+!/README.md
+!/src/
+!/setup
+/setup/*
+!/setup/Make.KNL_Serial
